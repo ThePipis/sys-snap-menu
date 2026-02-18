@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SNAP="${1:-}"
+if [[ -z "${SNAP}" ]]; then
+  echo "Uso: sys-accept <snapshot_name>"
+  exit 1
+fi
+
+DEV="/dev/vg0/${SNAP}"
+
+echo "== Eliminando snapshot ${DEV}"
+lvremove -y "${DEV}"
+
+echo "== etckeeper commit: post"
+( cd /etc && etckeeper commit "post: cambios aceptados (${SNAP})" ) || true
+
+echo "== OK"

@@ -1,0 +1,19 @@
+sudo tee /usr/local/bin/sys-reset > /dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+SNAP="${1:-}"
+if [[ -z "${SNAP}" ]]; then
+  echo "Uso: sys-reset <snapshot_name>" >&2
+  echo "Ver snapshots: sudo lvs -a" >&2
+  exit 1
+fi
+
+DEV="/dev/vg0/${SNAP}"
+
+echo "== Programando rollback (merge) de ${DEV}"
+lvconvert --merge "${DEV}"
+
+echo "== Reiniciando para aplicar rollback"
+reboot
+EOF

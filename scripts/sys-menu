@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fuerza interacción real aunque sudo/remote-ssh meta stdin raro
+if [[ -t 0 ]]; then
+  exec </dev/tty >/dev/tty 2>/dev/tty
+fi
+
+COMMIT_CMD="/usr/local/bin/sys-commit"
+RESET_CMD="/usr/local/bin/sys-reset"
+ACCEPT_CMD="/usr/local/bin/sys-accept"
+
+NOTEDIR="/var/lib/sys-snap"
+NOTES="${NOTEDIR}/notes.tsv"
+
+# Colores (ANSI)
+RED="\033[31m"
+GREEN="\033[32m"
+YELLOW="\033[33m"
+CYAN="\033[36m"
+BOLD="\033[1m"
+RESET="\033[0m"
+
+need_cmd(){ command -v "$1" >/dev/null 2>&1 || { echo "FALTA comando: $1"; exit 1; }; }
+need_file(){ [[ -x "$1" ]] || { echo "FALTA o no ejecutable: $1"; exit 1; }; }
+
+need_cmd lvs; need_cmd vgs; need_cmd awk; need_cmd sed; need_cmd grep; need_cmd etckeeper
+need_file "$COMMIT_CMD"; need_file "$RESET_CMD"; need_file "$ACCEPT_CMD"
+
+mkdir -p "${NOTEDIR}" 2>/dev/null || true
+chmod 700 "${NOTEDIR}" 2>/dev/null || true
+
+# Helpers
+vg_stats() {
+  # outputs: VSizeGiB VFreeGiB
+  local out
+  out="$(vgs --noheadings --units g -o vg_size,vg_free vg0 | tr -s ' ' | sed 's/^ *//;s/ *$//')"
+  local size free
+  size="$(awk '{gsub(/g/,"",$1); print $1}' <<<"$out")"
+  free="$(awk '{gsub(/g/,"",$2); print $2}' <<<"$out")"
+  # as integers for thresholds
+  local size_i free_i
+  size_i="$(awk -v x="$size" 'BEGIN{printf "%d\n", x+0.5}')"
+  free_i="$(awk -v x="$free" 'BEGIN{printf "%d\n", x+0.5}')"
+  echo "$size_i $free_i"
+}
+
+bar() {
+  # args: percent_free (0-100)
+  local p="$1"
+  local w=30
+  local filled=$(( p*w/100 ))
+  local empty=$(( w-filled ))
+  printf "["
+  printf "%0.s█" $(seq 1 "$filled") 2>/dev/null || true
+  printf "%0.s░" $(seq 1 "$empty") 2>/dev/null || true
+  printf "] %s%% libre" "$p"
+}
+
+space_status() {
+  # returns: color + label based on VFree
+  local free_g="$1"
+  if [[ "$free_g" -ge 60 ]]; then
+    echo -e "${GREEN}OK${RESET}"
+  elif [[ "$free_g" -ge 20 ]]; then
+    echo -e "${YELLOW}BAJO${RESET}"
+  else
+    echo -e "${RED}CRITICO${RESET}"
+  fi
+}
+
+list_snaps() {
+  # List snapshots in vg0 with origin=lv_root
+  lvs --noheadings --separator '|' -o lv_name,origin,vg_name,lv_size,data_percent 2>/dev/null \
+    | awk -F'|' '{
+        for(i=1;i<=5;i++){gsub(/^[ \t]+|[ \t]+$/,"",$i)}
+        if($3=="vg0" && $2=="lv_root" && $1 ~ /^snap_root_/) print $1 "|" $4 "|" $5
+      }' \
+    | sort -r
+}
+
+note_for() {
+  local snap="$1"
+  [[ -f "$NOTES" ]] || return 0
+  awk -F'\t' -v s="$snap" '$1==s {print $3; exit}' "$NOTES" 2>/dev/null || true
+}
+
+ts_for() {
+  local snap="$1"
+  # name: snap_root_YYYYMMDD_HHMMSS
+  if [[ "$snap" =~ ^snap_root_([0-9]{8})_([0-9]{6})$ ]]; then
+    local d="${BASH_REMATCH[1]}"
+    local t="${BASH_REMATCH[2]}"
+    echo "${d:0:4}-${d:4:2}-${d:6:2} ${t:0:2}:${t:2:2}:${t:4:2}"
+  else
+    echo "-"
+  fi
+}
+
+recommend_delete() {
+  # Recommend which snapshot(s) to delete if low space:
+  # Prefer snapshots with highest Data% (most consuming) or oldest if Data% missing.
+  mapfile -t rows < <(list_snaps)
+  if [[ ${#rows[@]} -eq 0 ]]; then
+    echo "No hay snapshots para borrar."
+    return
+  fi
+  # Sort by Data% desc primarily; fallback by name asc (oldest) if Data% empty
+  printf "%s\n" "${rows[@]}" \
+    | awk -F'|' '{
+        dp=$3; gsub(/%/,"",dp);
+        if(dp=="") dp=0;
+        print dp "\t" $1
+      }' \
+    | sort -nr \
+    | head -n 3 \
+    | awk '{print "- " $2}'
+}
+
+print_header() {
+  clear || true
+  echo -e "${BOLD}SYS-MENU${RESET}  (LVM snapshots + etckeeper)  -> 'git commit/reset'"
+  echo "============================================================"
+  echo
+
+  read -r VS VF < <(vg_stats)
+  local used=$(( VS - VF ))
+  local pfree=0
+  if [[ "$VS" -gt 0 ]]; then pfree=$(( VF*100/VS )); fi
+
+  local status
+  status="$(space_status "$VF")"
+
+  echo -e "Estado actual (vg0): ${CYAN}${VS}G${RESET} total | ${CYAN}${VF}G${RESET} libre | usado ${CYAN}${used}G${RESET} | estado: ${status}"
+  echo -e "Libre: $(bar "$pfree")"
+  echo
+
+  if [[ "$VF" -lt 20 ]]; then
+    echo -e "${RED}ALERTA:${RESET} espacio libre < 20G. No deberías crear más commits."
+    echo -e "${RED}Sugerencia:${RESET} borra snapshots (los que más consumen primero):"
+    recommend_delete
+    echo
+  elif [[ "$VF" -lt 60 ]]; then
+    echo -e "${YELLOW}AVISO:${RESET} espacio libre moderado. Puedes commitear, pero controla Data% de snapshots."
+    echo
+  else
+    echo -e "${GREEN}OK:${RESET} hay espacio suficiente para crear commits."
+    echo
+  fi
+}
+
+pause(){ echo; read -r -p "Enter para continuar..." _; }
+
+choose_snapshot() {
+  mapfile -t rows < <(list_snaps)
+  if [[ ${#rows[@]} -eq 0 ]]; then
+    echo "No hay snapshots en vg0." >&2
+    return 1
+  fi
+
+  {
+    echo
+    echo -e "${BOLD}Snapshots disponibles:${RESET}"
+    echo "------------------------------------------------------------"
+
+    local i=1
+    for r in "${rows[@]}"; do
+      IFS='|' read -r name size dp <<<"$r"
+      local when note
+      when="$(ts_for "$name")"
+      note="$(note_for "$name")"
+      [[ -z "$dp" ]] && dp="0.00"
+      printf "  [%d] %s | size=%s | Data%%=%s%% | %s\n" "$i" "$name" "$size" "$dp" "$when"
+      [[ -n "$note" ]] && printf "      nota: %s\n" "$note"
+      i=$((i+1))
+    done
+
+    echo "------------------------------------------------------------"
+    echo "0) Cancelar"
+    echo
+  } >&2
+
+  local idx
+  read -r -p "Elige número (1-${#rows[@]}) o 0: " idx >&2
+
+  if [[ "$idx" == "0" ]]; then
+    echo "Cancelado." >&2
+    return 1
+  fi
+
+  if [[ "$idx" =~ ^[0-9]+$ ]] && [[ "$idx" -ge 1 ]] && [[ "$idx" -le ${#rows[@]} ]]; then
+    IFS='|' read -r chosen _ <<<"${rows[$((idx-1))]}"
+    echo "$chosen"   # <-- SOLO esto va por stdout (capturable)
+    return 0
+  fi
+
+  echo "Selección inválida." >&2
+  return 1
+}
+
+do_commit() {
+  read -r VS VF < <(vg_stats)
+  if [[ "$VF" -lt 20 ]]; then
+    echo -e "${RED}BLOQUEADO:${RESET} vg0 libre < 20G. Borra snapshots antes de crear un commit."
+    echo -e "${RED}Recomendación:${RESET}"
+    recommend_delete
+    return
+  fi
+  echo -e "${BOLD}Commit${RESET} (crear snapshot + etckeeper pre)"
+  echo
+  read -r -p "Describe el cambio (mensaje): " msg
+  msg="${msg:-change}"
+  echo
+  echo -e "Ejecutando: ${CYAN}sudo sys-commit \"$msg\"${RESET}"
+  echo "------------------------------------------------------------"
+  sudo "$COMMIT_CMD" "$msg"
+  echo "------------------------------------------------------------"
+}
+
+do_accept() {
+  echo -e "${BOLD}Accept${RESET} (borrar snapshot + etckeeper post)"
+  echo
+  local snap
+  if ! snap="$(choose_snapshot)"; then return; fi
+  echo
+  read -r -p "CONFIRMA borrar '$snap' (escribe YES): " yn
+  yn="${yn,,}"   # a minúsculas
+  if [[ "$yn" != "yes" ]]; then echo "Abortado."; return; fi
+  echo
+  sudo "$ACCEPT_CMD" "$snap"
+}
+
+do_reset() {
+  echo -e "${BOLD}Reset${RESET} (rollback + reboot)"
+  echo
+  local snap
+  if ! snap="$(choose_snapshot)"; then return; fi
+  echo
+  echo -e "${RED}AVISO:${RESET} se hará rollback del root y REINICIO."
+  read -r -p "CONFIRMA rollback a '$snap' (escribe ROLLBACK): " yn
+  yn="${yn,,}"
+  if [[ "$yn" != "rollback" ]]; then echo "Abortado."; return; fi
+  echo
+  sudo "$RESET_CMD" "$snap"
+}
+
+do_list() {
+  echo -e "${BOLD}Lista detallada de snapshots${RESET}"
+  echo
+  mapfile -t rows < <(list_snaps)
+  if [[ ${#rows[@]} -eq 0 ]]; then
+    echo "  (ninguno)"
+    return
+  fi
+  for r in "${rows[@]}"; do
+    IFS='|' read -r name size dp <<<"$r"
+    local when note
+    when="$(ts_for "$name")"
+    note="$(note_for "$name")"
+    [[ -z "$dp" ]] && dp="0.00"
+    echo -e "${CYAN}${name}${RESET}"
+    echo "  fecha:   $when"
+    echo "  size:    $size"
+    echo "  Data%:   ${dp}%  (cuánto del snapshot ya se ha consumido)"
+    [[ -n "$note" ]] && echo "  nota:    $note"
+    echo "  lvs:     $(lvs --noheadings -o lv_attr,origin,devices /dev/vg0/"$name" 2>/dev/null | tr -s ' ' | sed 's/^ *//')"
+    echo
+  done
+}
+
+do_health() {
+  echo -e "${BOLD}Health${RESET} (estado rápido)"
+  echo
+  read -r VS VF < <(vg_stats)
+  local used=$(( VS - VF ))
+  echo "VG0:"
+  echo "  total: ${VS}G"
+  echo "  libre: ${VF}G"
+  echo "  usado: ${used}G"
+  echo "  estado: $(space_status "$VF")"
+  echo
+  echo "LV root:"
+  lvs --noheadings -o vg_name,lv_name,lv_size,lv_attr /dev/vg0/lv_root 2>/dev/null | sed 's/^/  /'
+  echo
+  echo "Snapshots:"
+  lvs --noheadings -o lv_name,lv_size,origin,data_percent vg0 2>/dev/null | sed 's/^/  /'
+  echo
+  echo "etckeeper (/etc):"
+  sudo etckeeper vcs status 2>/dev/null | sed 's/^/  /' || true
+  echo
+  echo "Últimos commits (/etc):"
+  sudo etckeeper vcs log --oneline -n 8 2>/dev/null | sed 's/^/  /' || true
+}
+
+main() {
+  while true; do
+    print_header
+    echo "Opciones:"
+    echo "  1) Commit (crear snapshot antes de cambios)"
+    echo "  2) Reset  (rollback a snapshot + reboot)"
+    echo "  3) Accept (borrar snapshot si te gustó el cambio)"
+    echo "  4) List   (listar snapshots + máximo detalle)"
+    echo "  5) Health (estado proactivo: espacio, snapshots, etckeeper)"
+    echo "  0) Salir"
+    echo
+    read -r -p "Selecciona opción: " opt
+    echo
+    case "${opt:-}" in
+      1) do_commit; pause ;;
+      2) do_reset; exit 0 ;;
+      3) do_accept; pause ;;
+      4) do_list; pause ;;
+      5) do_health; pause ;;
+      0) echo "Saliendo."; exit 0 ;;
+      *) echo "Opción inválida."; pause ;;
+    esac
+  done
+}
+
+main

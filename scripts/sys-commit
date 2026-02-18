@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MSG="${*:-change}"
+LV="/dev/vg0/lv_root"
+NOTEDIR="/var/lib/sys-snap"
+NOTES="${NOTEDIR}/notes.tsv"
+
+mkdir -p "${NOTEDIR}"
+chmod 700 "${NOTEDIR}"
+
+# Espacio libre vg0 en GiB (entero)
+VFREE_G=$(vgs --noheadings --units g -o vg_free vg0 | tr -d ' g' | awk '{printf "%d\n",$1}')
+
+if [[ "$VFREE_G" -lt 20 ]]; then
+  echo "ERROR: vg0 VFree < 20G (${VFREE_G}G). Libera espacio borrando snapshots."
+  exit 1
+fi
+
+# Default 50G, máximo 50% del VFree, mínimo 20G
+SIZE_G=50
+MAX_G=$(( VFREE_G / 2 ))
+if [[ "$SIZE_G" -gt "$MAX_G" ]]; then SIZE_G="$MAX_G"; fi
+if [[ "$SIZE_G" -lt 20 ]]; then SIZE_G=20; fi
+
+TS="$(date +%Y%m%d_%H%M%S)"
+NAME="snap_root_${TS}"
+
+echo "== etckeeper commit: pre: ${MSG}"
+( cd /etc && etckeeper commit "pre: ${MSG}" ) || true
+
+echo "== LVM snapshot: ${NAME} size ${SIZE_G}G"
+lvcreate -L "${SIZE_G}G" -s -n "${NAME}" "${LV}"
+
+# Guarda nota
+printf "%s\t%s\t%s\n" "${NAME}" "${TS}" "${MSG}" >> "${NOTES}"
+chmod 600 "${NOTES}"
+
+echo "== OK"
+echo "Snapshot: /dev/vg0/${NAME}"
+echo "Rollback: sys-reset ${NAME}"
+echo "Accept:   sys-accept ${NAME}"
