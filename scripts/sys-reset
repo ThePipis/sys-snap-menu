@@ -1,4 +1,3 @@
-sudo tee /usr/local/bin/sys-reset > /dev/null <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -16,4 +15,3 @@ lvconvert --merge "${DEV}"
 
 echo "== Reiniciando para aplicar rollback"
 reboot
-EOF
